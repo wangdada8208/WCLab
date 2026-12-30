@@ -558,9 +558,42 @@ BOOL WCProcessIsRunning(NSString *name) {
 
 #pragma mark - 诊断
 
+static NSString *WCApplicationIdentifier(void) {
+    id value = WCCopyEntitlement(@"application-identifier");
+    return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+BOOL WCSignatureIdentityMatchesBundle(void) {
+    NSString *appID = WCApplicationIdentifier();
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+    if (!appID.length || !bundle.length) return NO;
+    return [appID isEqualToString:bundle] ||
+           [appID hasSuffix:[@"." stringByAppendingString:bundle]];
+}
+
+NSString *WCSignatureIdentitySummary(void) {
+    NSString *appID = WCApplicationIdentifier();
+    id team = WCCopyEntitlement(@"com.apple.developer.team-identifier");
+    return [NSString stringWithFormat:
+            @"Bundle ID: %@\napplication-identifier: %@\nteam-identifier: %@\n"
+            @"application-identifier matches Bundle ID: %@",
+            NSBundle.mainBundle.bundleIdentifier ?: @"?",
+            appID ?: @"?",
+            [team isKindOfClass:NSString.class] ? team : @"?",
+            WCSignatureIdentityMatchesBundle() ? @"yes" : @"no"];
+}
+
 NSString *WCAppGroupDiagnostics(void) {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"Bundle ID: %@\n", NSBundle.mainBundle.bundleIdentifier ?: @"?"];
+    [out appendFormat:@"%@\n", WCSignatureIdentitySummary()];
+    if (!WCSignatureIdentityMatchesBundle()) {
+        [out appendString:@"Hint: application-identifier does not name this app's bundle id. "
+                          @"On iOS 27.3+ siriactionsd only accepts callers whose application-identifier "
+                          @"points at an installed app (bundle id after the team prefix), so hotd0g is "
+                          @"refused before the request is handled. Sideloadly's free signing appends "
+                          @".<TEAMID> to the App ID; installing a companion app with that bundle id "
+                          @"lets the service's lookup succeed.\n"];
+    }
     NSString *override = WCAppGroupOverride();
     [out appendFormat:NSLocalizedString(@"Set manually: %@\n", nil), override ?: NSLocalizedString(@"(none)", nil)];
     [out appendFormat:NSLocalizedString(@"Worked before: %@\n", nil), WCLastGoodGroup ?: NSLocalizedString(@"(none)", nil)];

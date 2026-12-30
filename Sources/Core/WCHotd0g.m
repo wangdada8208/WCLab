@@ -5,6 +5,7 @@
 //
 
 #import "WCHotd0g.h"
+#import "WCSandbox.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -254,6 +255,7 @@ static NSDate *WCHNextRetry;           // 整条通道失败后的退避
 static NSTimeInterval WCHLastCost;     // 上一次授权花了多久，用于诊断
 static NSInteger WCHReplyArity;        // 3: (wrapper, bookmark, error) 2: (wrapper, error)
 static BOOL WCHConnectionDropped;      // 这一次调用是不是连接被掐断（而不是 daemon 回了错误）
+static dispatch_semaphore_t WCHAttemptSemaphore; // 连接被掐断/代理报错时立刻结束本次等待
 
 /// 一台机器上能用的组合不一定只有一种：27.0.1 用"默认协议 + options 0"就能通，
 /// 往后的系统可能在连接期就掐断，所以每个组合都试一遍，成功的那个粘住。
@@ -289,6 +291,7 @@ static NSInteger WCHProxyArity(Protocol *real, BOOL useReal) {
 }
 
 static void WCHDropConnection(NSString *reason) {
+    WCHAttemptSemaphore = nil; // 旧连接的异步回调不要再打断下一次等待
     if (WCHConnection) [WCHConnection invalidate];
     WCHConnection = nil;
     WCHProxy = nil;
@@ -325,16 +328,20 @@ static BOOL WCHConnect(void) {
         WCHConnectionDropped = YES;
         WCHLog(@"connection interrupted");
         WCHConnection = nil; WCHProxy = nil; WCHConnectionState = 0;
+        if (WCHAttemptSemaphore) dispatch_semaphore_signal(WCHAttemptSemaphore);
     };
     connection.invalidationHandler = ^{
+        WCHConnectionDropped = YES;
         WCHLog(@"connection invalidated");
         WCHConnection = nil; WCHProxy = nil; WCHConnectionState = 0;
+        if (WCHAttemptSemaphore) dispatch_semaphore_signal(WCHAttemptSemaphore);
     };
     [connection resume];
     id proxy = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
         WCHConnectionDropped = YES;
         WCHLog(@"xpc error %@ %ld %@", error.domain, (long)error.code, error.localizedDescription);
         WCHConnectionState = 0;
+        if (WCHAttemptSemaphore) dispatch_semaphore_signal(WCHAttemptSemaphore);
     }];
     if (!proxy) {
         [connection invalidate];
@@ -386,6 +393,7 @@ static BOOL WCHResolveWithin(NSData *bookmark, NSString **outURL, NSData **outSc
         __block NSString *failure = nil;
         __block BOOL timedOut = NO;
         dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        WCHAttemptSemaphore = semaphore;
 
         if (WCHReplyArity == 2) {
             void (^reply)(id, NSError *) = ^(id wrapper, NSError *error) {
@@ -444,6 +452,8 @@ static BOOL WCHResolveWithin(NSData *bookmark, NSString **outURL, NSData **outSc
             timedOut = YES;
             failure = [NSString stringWithFormat:@"no reply in %.1fs", timeout];
         }
+        WCHAttemptSemaphore = nil;
+        if (!failure && WCHConnectionDropped) failure = @"connection dropped";
 
         if (scope.length) {
             if (outURL) *outURL = url;
@@ -505,17 +515,26 @@ static BOOL WCHLoadCarrier(void) {
     NSData *bootstrap = WCHBookmarkFor(root, &failure);
     if (!bootstrap.length) {
         WCHLog(@"bootstrap bookmark failed: %@", failure);
+        WCHCarrierState = 0;
         return NO;
     }
     NSData *scope = nil;
     NSString *url = nil;
-    if (!WCHResolveWithin(bootstrap, &url, &scope, &failure, 1.6, 2.5) || !scope.length) {
+    // 冷启动的 siriactionsd 首次响应可能要几秒；首个超时放宽到 5s，整条策略阶梯的
+    // 预算放宽到 25s，并配合下面的“连接被掐断立刻结束等待”，让后面的策略组合有机会被尝试。
+    if (!WCHResolveWithin(bootstrap, &url, &scope, &failure, 5.0, 25.0) || !scope.length) {
         WCHLog(@"bootstrap resolve failed: %@", failure ?: @"no scope");
+        if (!WCSignatureIdentityMatchesBundle()) {
+            WCHLog(@"hint: application-identifier does not match Bundle ID — iOS 27.3+ siriactionsd "
+                   @"only accepts callers whose application-identifier names an installed app");
+        }
+        WCHCarrierState = 0;
         return NO;
     }
     int64_t handle = WCHConsumeToken(scope);
     if (handle < 0) {
         WCHLog(@"bootstrap scope would not consume");
+        WCHCarrierState = 0;
         return NO;
     }
     WCHLog(@"bootstrap ok (%@, handle=%lld)", url, (long long)handle);
@@ -523,17 +542,20 @@ static BOOL WCHLoadCarrier(void) {
     NSData *bookmark = WCHBookmarkFor(cloud, &failure);
     if (!bookmark.length) {
         WCHLog(@"iCloud Drive bookmark failed: %@", failure);
+        WCHCarrierState = 0;
         return NO;
     }
     NSData *record = WCHRecordFor(bookmark, 0x2070);
     if (!record.length) {
         WCHLog(@"iCloud Drive bookmark has no FileProvider identifier");
+        WCHCarrierState = 0;
         return NO;
     }
     NSString *identifier = [[NSString alloc] initWithData:record encoding:NSUTF8StringEncoding];
     NSArray<NSString *> *parts = [identifier componentsSeparatedByString:@"/"];
     if (parts.count < 5 || !parts[1].length) {
         WCHLog(@"unexpected carrier identifier: %@", identifier);
+        WCHCarrierState = 0;
         return NO;
     }
     WCHCarrier = @{@"bookmark": bookmark, @"blob": parts[1]};

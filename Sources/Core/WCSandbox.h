@@ -59,6 +59,14 @@ BOOL WCCacheFilesLocked(NSString *dir);
 /// 生成过程中会真的去申请一次扩展，耗时约 1 秒。
 NSString *WCAppGroupDiagnostics(void);
 
+/// 签名里的 application-identifier 是否指向本 App 的 Bundle ID（接受 TEAMID.<bundle> 或 <bundle>）。
+/// iOS 27.3 起 siriactionsd 只接受 application-identifier 能找到已安装 App 的调用；Sideloadly 的
+/// 免费签名会把 App ID 生成为 <bundle>.<TEAMID>，导致 hotd0g 连接被拒。
+BOOL WCSignatureIdentityMatchesBundle(void);
+
+/// 签名身份摘要（Bundle ID / application-identifier / team-identifier / 是否匹配），供诊断展示。
+NSString *WCSignatureIdentitySummary(void);
+
 /// 一个已安装的微信（含多开分身）。
 @interface WCWeChatApp : NSObject
 @property (nonatomic, copy) NSString *bundleID;
